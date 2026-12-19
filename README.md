@@ -13,8 +13,24 @@ From the folder containing `manage.py`, in PowerShell:
 .\venv\Scripts\python.exe -m pip install -r requirements.txt
 .\venv\Scripts\python.exe manage.py migrate
 .\venv\Scripts\python.exe manage.py seed_movies
+.\venv\Scripts\python.exe manage.py maintain_schedule
 .\venv\Scripts\python.exe manage.py runserver
 ```
+
+### Periodic rolling schedule maintenance
+
+CineBook maintains a centralized rolling schedule covering today and the next
+7 days in `Asia/Kolkata` (IST). Public pages safely replenish missing active
+(`now_showing`) movie showtimes automatically when needed, and you can also
+run the idempotent command on a daily schedule (for example at 00:05 IST via
+cron or Windows Task Scheduler):
+
+```powershell
+.\venv\Scripts\python.exe manage.py maintain_schedule
+```
+
+Useful flags: `--days 7`, `--city Hyderabad`, `--include-all-statuses`, and
+`--dry-run`. Existing showtimes, bookings, and seat reservations are preserved.
 
 Open `http://127.0.0.1:8000/`. Create an administrator when needed with
 `.\venv\Scripts\python.exe manage.py createsuperuser`, then sign in at

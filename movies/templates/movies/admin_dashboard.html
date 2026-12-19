@@ -124,11 +124,23 @@
     <section class="admin-section mb-5" aria-labelledby="bookings-heading">
         <div class="admin-section-header d-flex justify-content-between align-items-center flex-wrap gap-2 mb-3">
             <h2 id="bookings-heading" class="admin-section-title">Movie Bookings</h2>
-            <form method="get" class="d-flex gap-2" id="booking-search-form">
+            <form method="get" class="d-flex flex-wrap gap-2" id="booking-search-form">
                 <input type="hidden" name="user_search" value="{{ user_search }}">
+                <select name="booking_status" class="form-select form-select-sm" style="max-width:140px" aria-label="Filter by status">
+                    <option value="">All statuses</option>
+                    {% for value, label in booking_statuses %}
+                        <option value="{{ value }}"{% if booking_status == value %} selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+                <select name="booking_city" class="form-select form-select-sm" style="max-width:160px" aria-label="Filter by city">
+                    <option value="">All cities</option>
+                    {% for city in city_names %}
+                        <option value="{{ city }}"{% if booking_city == city %} selected{% endif %}>{{ city }}</option>
+                    {% endfor %}
+                </select>
                 <input type="search" name="booking_search" value="{{ booking_search }}"
-                       class="form-control form-control-sm" placeholder="Search bookings..." style="max-width:220px">
-                <button type="submit" class="btn btn-sm btn-cine-quiet">Search</button>
+                       class="form-control form-control-sm" placeholder="Search ref, movie, theatre, customer..." style="max-width:240px">
+                <button type="submit" class="btn btn-sm btn-cine-quiet">Filter</button>
             </form>
         </div>
         {% if bookings %}
@@ -137,11 +149,15 @@
                     <thead>
                         <tr>
                             <th>Ref</th>
-                            <th>Movie</th>
-                            <th>Showtime</th>
                             <th>Customer</th>
                             <th>Account</th>
+                            <th>Movie</th>
+                            <th>Theatre</th>
+                            <th>Screen</th>
+                            <th>Show Date</th>
+                            <th>Show Time</th>
                             <th>Seats</th>
+                            <th>Status</th>
                             <th>Total</th>
                             <th>Booked At</th>
                         </tr>
@@ -150,11 +166,10 @@
                         {% for b in bookings %}
                         <tr>
                             <td><code class="small">{{ b.booking_reference }}</code></td>
-                            <td>{{ b.showtime.movie.title }}</td>
-                            <td>{{ b.showtime.show_date }} {{ b.showtime.show_time|time:"g:i A" }}</td>
                             <td>
                                 {{ b.customer_name }}<br>
                                 <small class="text-muted">{{ b.customer_email }}</small>
+                                {% if b.customer_phone %}<br><small class="text-muted">{{ b.customer_phone }}</small>{% endif %}
                             </td>
                             <td>
                                 {% if b.user %}
@@ -163,11 +178,23 @@
                                     <span class="text-muted small">Guest</span>
                                 {% endif %}
                             </td>
+                            <td>{{ b.showtime.movie.title }}</td>
+                            <td>{{ b.showtime.screen.theatre.name }}<br><small class="text-muted">{{ b.showtime.screen.theatre.city }}</small></td>
+                            <td>{{ b.showtime.screen.name }}</td>
+                            <td>{{ b.showtime.show_date|date:"d M Y" }}</td>
+                            <td>{{ b.showtime.show_time|time:"g:i A" }}</td>
                             <td>
                                 {% if b.selected_seats %}
                                     <span class="small">{{ b.selected_seats|join:", " }}</span>
                                 {% else %}
                                     <span class="text-muted small">—</span>
+                                {% endif %}
+                            </td>
+                            <td>
+                                {% if b.status == "confirmed" %}
+                                    <span class="badge bg-success">{{ b.get_status_display }}</span>
+                                {% else %}
+                                    <span class="badge bg-secondary">{{ b.get_status_display }}</span>
                                 {% endif %}
                             </td>
                             <td>&#8377;{{ b.total_paid }}</td>

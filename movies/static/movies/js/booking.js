@@ -110,107 +110,40 @@
     }
 
     /**
-     * Intelligent adjacent seat selection algorithm.
-     * Given a clicked seat checkbox, select requested contiguous seats in the same row.
+     * Allow free seat selection and deselection across all rows and sections
+     * within the current showtime, bounded by the chosen ticket quantity.
      */
-    function autoSelectAdjacentSeats(clickedCheckbox) {
-        const rowElement = clickedCheckbox.closest(".seat-row");
-        if (!rowElement) return;
-
-        const rowBoxes = [...rowElement.querySelectorAll(".seat-checkbox")];
-        const clickedIdx = rowBoxes.indexOf(clickedCheckbox);
-        if (clickedIdx === -1) return;
-
-        const targetCount = selectedQuantity;
-        if (targetCount <= 1) {
-            // Uncheck other seats and check only this one
-            checkboxes.forEach((b) => {
-                if (b !== clickedCheckbox) b.checked = false;
-            });
-            clickedCheckbox.checked = true;
-            return;
-        }
-
-        // Try primary contiguous block to the right: [clickedIdx ... clickedIdx + targetCount - 1]
-        let bestBlock = null;
-        const totalInRow = rowBoxes.length;
-
-        if (clickedIdx + targetCount <= totalInRow) {
-            const candidate = rowBoxes.slice(clickedIdx, clickedIdx + targetCount);
-            if (!candidate.some((b) => b.disabled)) {
-                bestBlock = candidate;
-            }
-        }
-
-        // If rightward block unavailable (boundary or booked seat), search in the same row:
-        if (!bestBlock) {
-            // First check blocks that still contain the clicked seat (shifted left)
-            for (let shift = 1; shift < targetCount; shift++) {
-                const start = clickedIdx - shift;
-                if (start >= 0 && start + targetCount <= totalInRow) {
-                    const block = rowBoxes.slice(start, start + targetCount);
-                    if (!block.some((b) => b.disabled)) {
-                        bestBlock = block;
-                        break;
-                    }
-                }
-            }
-        }
-
-        // Check any other contiguous block in the same row
-        if (!bestBlock) {
-            for (let start = 0; start <= totalInRow - targetCount; start++) {
-                const block = rowBoxes.slice(start, start + targetCount);
-                if (!block.some((b) => b.disabled)) {
-                    bestBlock = block;
-                    break;
-                }
-            }
-        }
-
-        if (bestBlock) {
-            // Uncheck all other seats across all rows
-            checkboxes.forEach((b) => {
-                b.checked = false;
-            });
-            // Check the intelligent adjacent block
-            bestBlock.forEach((b) => {
-                b.checked = true;
-            });
-            if (seatQuantityError) {
-                seatQuantityError.textContent = "";
-            }
-        } else {
-            // No full contiguous block in this row; keep this seat selected and advise user
-            const currentSelectedCount = checkboxes.filter((b) => b.checked).length;
-            if (currentSelectedCount > targetCount) {
-                clickedCheckbox.checked = false;
-            }
-            if (seatQuantityError) {
-                seatQuantityError.textContent =
-                    `Could not find ${targetCount} adjacent seats in this row. You can select another row or pick available seats individually.`;
-            }
-        }
-    }
-
     checkboxes.forEach((checkbox) => {
-        checkbox.addEventListener("click", (event) => {
-            if (checkbox.disabled) return;
-
-            if (checkbox.checked) {
-                // If user clicks an unselected seat, trigger intelligent adjacent selection
-                autoSelectAdjacentSeats(checkbox);
-            } else {
-                // Seat was deselected manually
-                if (seatQuantityError) {
-                    seatQuantityError.textContent = "";
-                }
+        checkbox.addEventListener("change", () => {
+            if (checkbox.disabled) {
+                checkbox.checked = false;
+                return;
             }
-            updateBooking();
+
+            if (selectedQuantity < 1) {
+                checkbox.checked = false;
+                if (seatQuantityError) {
+                    seatQuantityError.textContent = "Choose a ticket quantity from 1 to 6 first.";
+                }
+                return;
+            }
+
+            const selectedNow = checkboxes.filter((b) => b.checked);
+            if (checkbox.checked && selectedNow.length > selectedQuantity) {
+                checkbox.checked = false;
+                if (seatQuantityError) {
+                    seatQuantityError.textContent =
+                        `You already selected ${selectedQuantity} seat${selectedQuantity === 1 ? "" : "s"}. Deselect a seat or increase Tickets above.`;
+                }
+                updateBooking(true);
+                return;
+            }
+
+            updateBooking(false);
         });
     });
 
-    function updateBooking() {
+    function updateBooking(preserveMessage = false) {
         const selected = checkboxes.filter((box) => box.checked);
         const sectionTotals = new Map();
         let total = 0;
@@ -219,11 +152,19 @@
             const price = Number(checkbox.dataset.price) || 0;
             const section = checkbox.dataset.section || "General";
             total += price;
-            sectionTotals.set(section, (sectionTotals.get(section) || 0) + price);
+            const entry = sectionTotals.get(section) || { count: 0, amount: 0 };
+            entry.count += 1;
+            entry.amount += price;
+            sectionTotals.set(section, entry);
         });
 
         if (selectedDisplay) {
-            selectedDisplay.textContent = selected.map((b) => b.value).join(", ") || "None";
+            selectedDisplay.textContent = selected
+                .map((b) => {
+                    const price = Number(b.dataset.price) || 0;
+                    return `${b.value} (₹${price.toFixed(2)})`;
+                })
+                .join(", ") || "None";
         }
         if (countDisplay) {
             countDisplay.textContent = String(selected.length);
@@ -233,7 +174,7 @@
         }
         if (sectionDisplay) {
             sectionDisplay.textContent = [...sectionTotals.entries()]
-                .map(([section, amount]) => `${section}: ₹${amount.toFixed(2)}`)
+                .map(([section, entry]) => `${section} (${entry.count}): ₹${entry.amount.toFixed(2)}`)
                 .join(" · ") || "None";
         }
 
@@ -242,11 +183,13 @@
             submitButton.disabled = !exactCount;
         }
 
-        if (seatQuantityError && !seatQuantityError.textContent) {
-            if (selected.length > 0 && selected.length < selectedQuantity) {
+        if (seatQuantityError && !preserveMessage) {
+            if (exactCount || selected.length === 0) {
+                seatQuantityError.textContent = "";
+            } else if (selected.length < selectedQuantity) {
                 const diff = selectedQuantity - selected.length;
-                seatQuantityError.textContent = `Select ${diff} more seat${diff === 1 ? "" : "s"}.`;
-            } else if (selected.length > selectedQuantity) {
+                seatQuantityError.textContent = `Select ${diff} more seat${diff === 1 ? "" : "s"} from any section.`;
+            } else {
                 seatQuantityError.textContent = `You selected ${selected.length} seats. Choose exactly ${selectedQuantity}.`;
             }
         }

@@ -2,6 +2,7 @@
 import uuid
 from datetime import datetime, timedelta
 from decimal import Decimal
+from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.core.validators import (
@@ -13,6 +14,10 @@ from django.core.exceptions import ValidationError
 from django.db import models
 from django.db.models import Q
 from django.utils import timezone
+
+
+IST = ZoneInfo("Asia/Kolkata")
+CHANGEOVER_MINUTES = 20
 
 
 class Movie(models.Model):
@@ -86,7 +91,26 @@ class MoviePerson(models.Model):
         return f"{self.name} — {self.get_role_display()}"
 
 
+class ShowtimeQuerySet(models.QuerySet):
+    def bookable(self, now=None):
+        """Return active, open showtimes on active screens/theatres that have not started in IST."""
+        now_ist = (now or timezone.now()).astimezone(IST)
+        today_ist = now_ist.date()
+        current_time_ist = now_ist.time()
+        return self.filter(
+            is_active=True,
+            booking_open=True,
+            screen__is_active=True,
+            screen__theatre__is_active=True,
+        ).filter(
+            Q(show_date__gt=today_ist)
+            | Q(show_date=today_ist, show_time__gt=current_time_ist)
+        )
+
+
 class Showtime(models.Model):
+    objects = ShowtimeQuerySet.as_manager()
+
     movie = models.ForeignKey(
         Movie,
         on_delete=models.CASCADE,
@@ -157,6 +181,16 @@ class Showtime(models.Model):
                 name="showtime_ticket_price_positive",
             ),
         ]
+        indexes = [
+            models.Index(
+                fields=("show_date", "is_active", "booking_open"),
+                name="showtime_date_active_idx",
+            ),
+            models.Index(
+                fields=("movie", "show_date", "is_active"),
+                name="showtime_movie_date_idx",
+            ),
+        ]
 
     @property
     def city(self):
@@ -170,6 +204,20 @@ class Showtime(models.Model):
     def end_time(self):
         start = datetime.combine(self.show_date, self.show_time)
         return (start + timedelta(minutes=self.movie.duration)).time()
+
+    def is_expired(self, now=None):
+        now_ist = (now or timezone.now()).astimezone(IST)
+        start_ist = datetime.combine(self.show_date, self.show_time, tzinfo=IST)
+        return start_ist <= now_ist
+
+    def is_bookable(self, now=None):
+        return (
+            self.is_active
+            and self.booking_open
+            and self.screen.is_active
+            and self.screen.theatre.is_active
+            and not self.is_expired(now=now)
+        )
 
     def price_for_seat(self, seat_number):
         section = seat_number[:1]
@@ -191,7 +239,7 @@ class Showtime(models.Model):
             return
 
         start = datetime.combine(self.show_date, self.show_time)
-        end = start + timedelta(minutes=self.movie.duration + 20)
+        end = start + timedelta(minutes=self.movie.duration + CHANGEOVER_MINUTES)
         other_shows = (
             Showtime.objects.filter(
                 screen_id=self.screen_id,
@@ -206,7 +254,7 @@ class Showtime(models.Model):
         for other in other_shows:
             other_start = datetime.combine(other.show_date, other.show_time)
             other_end = other_start + timedelta(
-                minutes=other.movie.duration + 20
+                minutes=other.movie.duration + CHANGEOVER_MINUTES
             )
             if start < other_end and other_start < end:
                 raise ValidationError(
@@ -369,6 +417,10 @@ class Screen(models.Model):
 
 
 class SeatBooking(models.Model):
+    class Status(models.TextChoices):
+        CONFIRMED = "confirmed", "Confirmed"
+        CANCELLED = "cancelled", "Cancelled"
+
     showtime = models.ForeignKey(
         Showtime,
         on_delete=models.CASCADE,
@@ -386,6 +438,11 @@ class SeatBooking(models.Model):
     customer_email = models.EmailField()
     customer_phone = models.CharField(max_length=30, blank=True)
     selected_seats = models.JSONField()
+    status = models.CharField(
+        max_length=20,
+        choices=Status.choices,
+        default=Status.CONFIRMED,
+    )
     total_paid = models.DecimalField(
         "total due",
         max_digits=10,

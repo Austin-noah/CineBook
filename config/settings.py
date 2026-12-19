@@ -105,6 +105,9 @@ DATABASES = {
         'NAME': Path(
             os.environ.get("DJANGO_SQLITE_PATH", BASE_DIR / "db.sqlite3")
         ),
+        'OPTIONS': {
+            'timeout': 20,
+        },
     }
 }
 

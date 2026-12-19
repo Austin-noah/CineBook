@@ -4071,6 +4071,88 @@ html[data-theme="light"] .site-footer {
     object-fit: cover;
 }
 
+/* Light theme overrides for the featured/Salaar hero spotlight */
+html[data-theme="light"] .cinema-hero-section {
+    background: #ffffff;
+    border-bottom: 1px solid var(--line);
+    color: var(--text);
+}
+
+html[data-theme="light"] .cinema-hero-section .cinema-hero-backdrop {
+    opacity: 0.08;
+}
+
+html[data-theme="light"] .cinema-hero-section .hero-overlay {
+    background: linear-gradient(
+        90deg,
+        #ffffff 25%,
+        rgba(255, 255, 255, 0.92) 60%,
+        rgba(255, 255, 255, 0.96) 100%
+    );
+}
+
+html[data-theme="light"] .cinema-hero-section .hero-status-badge {
+    background: rgba(229, 9, 20, 0.08);
+    border-color: rgba(204, 45, 63, 0.45);
+    color: #b91c1c;
+}
+
+html[data-theme="light"] .cinema-hero-section .hero-title {
+    color: #111827;
+    text-shadow: none;
+}
+
+html[data-theme="light"] .cinema-hero-section .meta-pill {
+    background: #f3f4f6;
+    border-color: #d1d5db;
+    color: #1f2937;
+}
+
+html[data-theme="light"] .cinema-hero-section .rating-pill {
+    background: #fef3c7;
+    border-color: #f59e0b;
+    color: #92400e;
+}
+
+html[data-theme="light"] .cinema-hero-section .hero-credits-strip {
+    background: #f8fafc;
+    border-left-color: var(--accent);
+    color: #374151;
+}
+
+html[data-theme="light"] .cinema-hero-section .credit-role {
+    color: #4b5563;
+}
+
+html[data-theme="light"] .cinema-hero-section .credit-name {
+    color: #111827;
+}
+
+html[data-theme="light"] .cinema-hero-section .hero-synopsis {
+    color: #1f2937;
+}
+
+html[data-theme="light"] .cinema-hero-section .hero-poster-card {
+    border-color: var(--line);
+    box-shadow: 0 16px 36px rgba(17, 24, 39, 0.18);
+}
+
+html[data-theme="light"] .cinema-hero-section .hero-poster-card:hover {
+    box-shadow: 0 20px 44px rgba(204, 45, 63, 0.24);
+}
+
+html[data-theme="light"] .cinema-hero-section .hero-btn-details {
+    background: #f3f4f6 !important;
+    color: #111827 !important;
+    border-color: #d1d5db !important;
+}
+
+html[data-theme="light"] .cinema-hero-section .hero-btn-details:hover:not(:disabled) {
+    background: #e5e7eb !important;
+    color: #111827 !important;
+    border-color: #9ca3af !important;
+}
+
 /* Top Recommended Section enhancements */
 .recommended-accent {
     border-color: rgba(245, 158, 11, 0.3) !important;

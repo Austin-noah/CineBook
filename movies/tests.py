@@ -1745,3 +1745,725 @@ class EnhancedFeatureTests(TestCase):
         self.assertIn("user", booking_admin.readonly_fields)
         self.assertIn("booking_reference", booking_admin.readonly_fields)
 
+
+class CentralizedSchedulingTests(TestCase):
+    def setUp(self):
+        from datetime import datetime
+        from .models import IST
+
+        self.IST = IST
+        self.base_now = datetime(2026, 12, 19, 8, 0, tzinfo=IST)
+        self.theatre_a = Theatre.objects.create(
+            name="Alpha Multiplex (DEMO)",
+            city="Hyderabad",
+            cinema_type=Theatre.CinemaType.MULTIPLEX,
+            is_demo=True,
+        )
+        self.theatre_b = Theatre.objects.create(
+            name="Beta Cinemas (DEMO)",
+            city="Hyderabad",
+            cinema_type=Theatre.CinemaType.MULTIPLEX,
+            is_demo=True,
+        )
+        self.screen_a1 = Screen.objects.create(
+            theatre=self.theatre_a,
+            name="Screen 1",
+            screen_type=Screen.ScreenType.STANDARD,
+        )
+        self.screen_a2 = Screen.objects.create(
+            theatre=self.theatre_a,
+            name="Screen 2",
+            screen_type=Screen.ScreenType.IMAX,
+        )
+        self.screen_b1 = Screen.objects.create(
+            theatre=self.theatre_b,
+            name="Screen 1",
+            screen_type=Screen.ScreenType.PREMIUM,
+        )
+        self.movie_active = Movie.objects.create(
+            title="Orbit Zero",
+            genre="Sci-Fi",
+            duration=150,
+            release_date=date(2026, 12, 1),
+            language="Telugu",
+            status=Movie.Status.NOW_SHOWING,
+            description="Active film for rolling schedule testing.",
+        )
+        self.movie_catalogue = Movie.objects.create(
+            title="Archive Classic",
+            genre="Drama",
+            duration=120,
+            release_date=date(2010, 5, 1),
+            language="English",
+            status=Movie.Status.CATALOGUE,
+            description="Catalogue film excluded from default rolling schedule.",
+        )
+
+    def test_rolling_schedule_covers_today_plus_seven_days_ist(self):
+        from datetime import timedelta
+        from .scheduling import maintain_schedule
+
+        result = maintain_schedule(now=self.base_now)
+        expected_dates = [
+            date(2026, 12, 19) + timedelta(days=i) for i in range(8)
+        ]
+
+        self.assertGreater(result["created"], 0)
+        self.assertEqual(result["window_start"], expected_dates[0])
+        self.assertEqual(result["window_end"], expected_dates[-1])
+
+        active_dates = sorted(
+            set(
+                Showtime.objects.filter(movie=self.movie_active).values_list(
+                    "show_date", flat=True
+                )
+            )
+        )
+        self.assertEqual(active_dates, expected_dates)
+        self.assertFalse(
+            Showtime.objects.filter(movie=self.movie_catalogue).exists()
+        )
+        # Multiple theatres and screens assigned with zero overlaps.
+        used_theatres = set(
+            Showtime.objects.filter(movie=self.movie_active).values_list(
+                "screen__theatre_id", flat=True
+            )
+        )
+        self.assertEqual(used_theatres, {self.theatre_a.pk, self.theatre_b.pk})
+        used_screens = set(
+            Showtime.objects.filter(movie=self.movie_active).values_list(
+                "screen_id", flat=True
+            )
+        )
+        self.assertGreaterEqual(len(used_screens), 2)
+
+    def test_schedule_is_idempotent_stable_and_non_overlapping(self):
+        from datetime import datetime, timedelta
+        from .scheduling import maintain_schedule, needs_maintenance
+
+        first = maintain_schedule(now=self.base_now)
+        snapshot = list(
+            Showtime.objects.order_by("pk").values_list(
+                "pk", "screen_id", "show_date", "show_time", "demo_seed_key"
+            )
+        )
+        second = maintain_schedule(now=self.base_now)
+
+        self.assertGreater(first["created"], 0)
+        self.assertEqual(second["created"], 0)
+        self.assertFalse(needs_maintenance(city="Hyderabad", now=self.base_now))
+        self.assertEqual(
+            list(
+                Showtime.objects.order_by("pk").values_list(
+                    "pk", "screen_id", "show_date", "show_time", "demo_seed_key"
+                )
+            ),
+            snapshot,
+        )
+
+        for screen_id in (self.screen_a1.pk, self.screen_a2.pk, self.screen_b1.pk):
+            shows = list(
+                Showtime.objects.filter(screen_id=screen_id)
+                .select_related("movie")
+                .order_by("show_date", "show_time")
+            )
+            for idx in range(len(shows) - 1):
+                a, b = shows[idx], shows[idx + 1]
+                a_end = datetime.combine(a.show_date, a.show_time) + timedelta(
+                    minutes=a.movie.duration + 20
+                )
+                b_start = datetime.combine(b.show_date, b.show_time)
+                self.assertLessEqual(a_end, b_start)
+
+    def test_management_command_dry_run_and_idempotency(self):
+        out_dry = StringIO()
+        call_command("maintain_schedule", "--dry-run", "--city", "Hyderabad", stdout=out_dry)
+        self.assertIn("would be added", out_dry.getvalue())
+        self.assertEqual(Showtime.objects.count(), 0)
+
+        out_first = StringIO()
+        call_command("maintain_schedule", "--city", "Hyderabad", stdout=out_first)
+        first_count = Showtime.objects.count()
+        self.assertGreater(first_count, 0)
+
+        out_second = StringIO()
+        call_command("maintain_schedule", "--city", "Hyderabad", stdout=out_second)
+        self.assertIn("0 showtimes added", out_second.getvalue())
+        self.assertEqual(Showtime.objects.count(), first_count)
+
+    def test_ist_timezone_rollover_replenishes_next_day_and_preserves_bookings(self):
+        from datetime import datetime, timezone as dt_timezone
+        from .scheduling import get_schedule_window, maintain_schedule
+
+        # 2026-12-19 19:00 UTC is already 2026-12-20 00:30 IST.
+        utc_evening = datetime(2026, 12, 19, 19, 0, tzinfo=dt_timezone.utc)
+        self.assertEqual(get_schedule_window(now=utc_evening)[0], date(2026, 12, 20))
+        self.assertEqual(get_schedule_window(now=utc_evening)[-1], date(2026, 12, 27))
+
+        maintain_schedule(now=self.base_now)
+        day_zero_show = (
+            Showtime.objects.filter(
+                movie=self.movie_active,
+                show_date=date(2026, 12, 19),
+            )
+            .order_by("show_time")
+            .first()
+        )
+        booking = SeatBooking.objects.create(
+            showtime=day_zero_show,
+            customer_name="Rollover Guest",
+            customer_email="rollover@example.com",
+            selected_seats=["G01"],
+            total_paid=Decimal("100.00"),
+        )
+        SeatReservation.objects.create(
+            booking=booking,
+            showtime=day_zero_show,
+            seat_number="G01",
+        )
+
+        # Advance to next IST day (2026-12-20 00:30 IST).
+        rollover_result = maintain_schedule(now=utc_evening)
+        self.assertGreater(rollover_result["created"], 0)
+        self.assertTrue(
+            Showtime.objects.filter(
+                movie=self.movie_active,
+                show_date=date(2026, 12, 27),
+            ).exists()
+        )
+        # Historical booking and reservation remain completely intact.
+        self.assertTrue(SeatBooking.objects.filter(pk=booking.pk).exists())
+        self.assertTrue(
+            SeatReservation.objects.filter(
+                booking=booking, showtime=day_zero_show, seat_number="G01"
+            ).exists()
+        )
+        # Expired Day 0 showtime is excluded from bookable() queryset.
+        self.assertFalse(
+            Showtime.objects.bookable(now=utc_evening)
+            .filter(pk=day_zero_show.pk)
+            .exists()
+        )
+
+    def test_different_users_receive_identical_centralized_schedules(self):
+        User = get_user_model()
+        user_a = User.objects.create_user(username="alice_sched", password="password123")
+        user_b = User.objects.create_user(username="bob_sched", password="password123")
+        client_a = Client()
+        client_b = Client()
+        client_a.force_login(user_a)
+        client_b.force_login(user_b)
+
+        with patch("django.utils.timezone.now", return_value=self.base_now):
+            url = reverse("movie_showtimes", args=[self.movie_active.pk])
+            resp_a1 = client_a.get(url, {"city": "Hyderabad"})
+            ids_a1 = [
+                s.pk
+                for _, group in resp_a1.context["showtime_groups"]
+                for s in group
+            ]
+            resp_b = client_b.get(url, {"city": "Hyderabad"})
+            ids_b = [
+                s.pk
+                for _, group in resp_b.context["showtime_groups"]
+                for s in group
+            ]
+            resp_a2 = client_a.get(url, {"city": "Hyderabad"})
+            ids_a2 = [
+                s.pk
+                for _, group in resp_a2.context["showtime_groups"]
+                for s in group
+            ]
+
+        self.assertGreater(len(ids_a1), 0)
+        self.assertEqual(ids_a1, ids_b)
+        self.assertEqual(ids_a1, ids_a2)
+
+    def test_admin_activating_movie_schedules_rolling_shows_and_excludes_inactive_venues(self):
+        from django.test import RequestFactory
+        from django.contrib.messages.storage.fallback import FallbackStorage
+        from .admin import MovieAdmin
+
+        self.theatre_b.is_active = False
+        self.theatre_b.save(update_fields=["is_active"])
+
+        request = RequestFactory().post("/admin/movies/movie/add/")
+        request.user = get_user_model().objects.create_superuser(
+            username="sched_admin", email="sadmin@example.com", password="password123"
+        )
+        setattr(request, "session", "session")
+        messages_storage = FallbackStorage(request)
+        setattr(request, "_messages", messages_storage)
+
+        new_movie = Movie(
+            title="Admin Activated Film",
+            genre="Action",
+            duration=140,
+            release_date=date(2026, 12, 19),
+            language="Hindi",
+            status=Movie.Status.NOW_SHOWING,
+            description="Added through Django Admin.",
+        )
+        movie_admin = MovieAdmin(Movie, admin.site)
+        movie_admin.save_model(request, new_movie, form=None, change=False)
+
+        scheduled_shows = Showtime.objects.filter(movie=new_movie)
+        self.assertTrue(scheduled_shows.exists())
+        self.assertFalse(
+            scheduled_shows.filter(screen__theatre=self.theatre_b).exists()
+        )
+        self.assertTrue(
+            scheduled_shows.filter(screen__theatre=self.theatre_a).exists()
+        )
+
+
+class SharedBookingAndAdminSyncTests(TestCase):
+    def setUp(self):
+        from datetime import datetime
+        from .models import IST
+
+        self.now_ist = datetime(2026, 12, 19, 10, 0, tzinfo=IST)
+        self.User = get_user_model()
+        self.user_a = self.User.objects.create_user(
+            username="viewer_a", email="a@example.com", password="password123"
+        )
+        self.user_b = self.User.objects.create_user(
+            username="viewer_b", email="b@example.com", password="password123"
+        )
+        self.staff = self.User.objects.create_superuser(
+            username="cine_admin", email="admin@example.com", password="password123"
+        )
+        self.theatre = Theatre.objects.create(
+            name="Shared Hall (DEMO)",
+            city="Hyderabad",
+            is_demo=True,
+        )
+        self.screen = Screen.objects.create(
+            theatre=self.theatre,
+            name="Screen 1",
+        )
+        self.movie = Movie.objects.create(
+            title="Shared Seats Movie",
+            genre="Thriller",
+            duration=130,
+            release_date=date(2026, 12, 1),
+            language="English",
+            status=Movie.Status.NOW_SHOWING,
+            description="Movie for multi-user seat sync testing.",
+        )
+        self.future_show = Showtime.objects.create(
+            movie=self.movie,
+            screen=self.screen,
+            show_date=date(2026, 12, 19),
+            show_time=time(18, 0),
+            ticket_price=Decimal("100.00"),
+            ground_ticket_price=Decimal("100.00"),
+            middle_ticket_price=Decimal("150.00"),
+            upper_ticket_price=Decimal("250.00"),
+        )
+        self.expired_today_show = Showtime.objects.create(
+            movie=self.movie,
+            screen=self.screen,
+            show_date=date(2026, 12, 19),
+            show_time=time(9, 0),
+            ticket_price=Decimal("100.00"),
+        )
+
+    def test_shared_seat_sync_duplicate_rejection_and_server_price(self):
+        client_a = Client()
+        client_b = Client()
+        client_a.force_login(self.user_a)
+        client_b.force_login(self.user_b)
+
+        with patch("django.utils.timezone.now", return_value=self.now_ist):
+            # User A books G01 and G02 with tampered client total.
+            resp_a = client_a.post(
+                reverse("book_seats", args=[self.future_show.pk]),
+                {
+                    "ticket_quantity": "2",
+                    "selected_seats": ["G01", "G02"],
+                    "customer_name": "Alice Viewer",
+                    "customer_email": "a@example.com",
+                    "total_paid": "1.00",
+                },
+            )
+            self.assertEqual(resp_a.status_code, 302)
+            booking = SeatBooking.objects.get(showtime=self.future_show)
+            self.assertEqual(booking.total_paid, Decimal("200.00"))
+            self.assertEqual(booking.status, SeatBooking.Status.CONFIRMED)
+
+            # User B opens seat selection and sees G01, G02 unavailable (no-cache).
+            resp_b_get = client_b.get(
+                reverse("book_seats", args=[self.future_show.pk])
+            )
+            self.assertEqual(resp_b_get.status_code, 200)
+            self.assertIn("no-store", resp_b_get.headers.get("Cache-Control", ""))
+            self.assertIn("G01", resp_b_get.context["booked_seats"])
+            self.assertIn("G02", resp_b_get.context["booked_seats"])
+            self.assertEqual(resp_b_get.context["available_seat_count"], 98)
+
+            # User B attempts to book G01 anyway -> cleanly rejected.
+            resp_b_post = client_b.post(
+                reverse("book_seats", args=[self.future_show.pk]),
+                {
+                    "ticket_quantity": "1",
+                    "selected_seats": ["G01"],
+                    "customer_name": "Bob Viewer",
+                    "customer_email": "b@example.com",
+                },
+            )
+            self.assertEqual(resp_b_post.status_code, 200)
+            self.assertContains(resp_b_post, "G01")
+            self.assertContains(resp_b_post, "just been booked")
+            self.assertEqual(SeatBooking.objects.count(), 1)
+            self.assertEqual(SeatReservation.objects.count(), 2)
+
+    def test_expired_show_hidden_and_unbookable_but_booking_history_remains(self):
+        booking = SeatBooking.objects.create(
+            showtime=self.expired_today_show,
+            user=self.user_a,
+            customer_name="Alice Past",
+            customer_email="a@example.com",
+            selected_seats=["M01"],
+            total_paid=Decimal("150.00"),
+        )
+        SeatReservation.objects.create(
+            booking=booking,
+            showtime=self.expired_today_show,
+            seat_number="M01",
+        )
+
+        with patch("django.utils.timezone.now", return_value=self.now_ist):
+            showtimes_resp = self.client.get(
+                reverse("movie_showtimes", args=[self.movie.pk]),
+                {"city": "Hyderabad"},
+            )
+            shown_ids = [
+                s.pk
+                for _, group in showtimes_resp.context["showtime_groups"]
+                for s in group
+            ]
+            self.assertIn(self.future_show.pk, shown_ids)
+            self.assertNotIn(self.expired_today_show.pk, shown_ids)
+
+            expired_book_resp = self.client.get(
+                reverse("book_seats", args=[self.expired_today_show.pk])
+            )
+            self.assertEqual(expired_book_resp.status_code, 404)
+
+            success_resp = self.client.get(
+                reverse("booking_success", args=[booking.confirmation_token])
+            )
+            self.assertEqual(success_resp.status_code, 200)
+            self.assertContains(success_resp, "M01")
+
+    def test_admin_booking_dashboard_and_django_admin_visibility(self):
+        from .admin import SeatBookingAdmin, ShowtimeAdmin
+
+        booking = SeatBooking.objects.create(
+            showtime=self.future_show,
+            user=self.user_a,
+            customer_name="Alice AdminCheck",
+            customer_email="a@example.com",
+            selected_seats=["U05"],
+            total_paid=Decimal("250.00"),
+        )
+        SeatReservation.objects.create(
+            booking=booking,
+            showtime=self.future_show,
+            seat_number="U05",
+        )
+
+        # Verify Django Admin configuration and CB- reference search.
+        booking_admin = SeatBookingAdmin(SeatBooking, admin.site)
+        for col in (
+            "booking_reference",
+            "customer_name",
+            "user_account",
+            "movie_title",
+            "theatre_name",
+            "screen_name",
+            "show_date",
+            "show_time",
+            "seats_display",
+            "status",
+            "total_paid",
+            "booked_at",
+        ):
+            self.assertIn(col, booking_admin.list_display)
+
+        showtime_admin = ShowtimeAdmin(Showtime, admin.site)
+        self.assertFalse(showtime_admin.has_delete_permission(None, self.future_show))
+
+        admin_client = Client()
+        admin_client.force_login(self.staff)
+        changelist = admin_client.get(
+            reverse("admin:movies_seatbooking_changelist"),
+            {"q": booking.booking_reference},
+        )
+        self.assertEqual(changelist.status_code, 200)
+        self.assertContains(changelist, booking.booking_reference)
+        self.assertContains(changelist, "Alice AdminCheck")
+        self.assertContains(changelist, "Shared Hall (DEMO)")
+        self.assertContains(changelist, "Screen 1")
+        self.assertContains(changelist, "U05")
+        self.assertContains(changelist, "Confirmed")
+
+        # Custom staff dashboard shows full booking details and blocks normal users.
+        normal_client = Client()
+        normal_client.force_login(self.user_a)
+        denied = normal_client.get(reverse("admin_dashboard"))
+        self.assertEqual(denied.status_code, 302)
+
+        dash = admin_client.get(
+            reverse("admin_dashboard"),
+            {"booking_search": booking.booking_reference, "booking_status": "confirmed"},
+        )
+        self.assertEqual(dash.status_code, 200)
+        self.assertContains(dash, booking.booking_reference)
+        self.assertContains(dash, "Shared Hall (DEMO)")
+        self.assertContains(dash, "Screen 1")
+        self.assertContains(dash, "Confirmed")
+
+
+from django.test import TransactionTestCase
+
+
+class ConcurrentSeatBookingTests(TransactionTestCase):
+    def test_simultaneous_booking_requests_allow_only_one_reservation(self):
+        import threading
+        from datetime import datetime, timedelta
+        from django.db import connections
+        from .models import IST
+
+        theatre = Theatre.objects.create(
+            name="Concurrency Theatre (DEMO)",
+            city="Hyderabad",
+            is_demo=True,
+        )
+        screen = Screen.objects.create(theatre=theatre, name="Screen 1")
+        movie = Movie.objects.create(
+            title="Race Condition Test Film",
+            genre="Action",
+            duration=120,
+            release_date=date(2026, 12, 1),
+            language="English",
+            status=Movie.Status.NOW_SHOWING,
+            description="Concurrency test movie.",
+        )
+        future_date = (datetime.now(IST) + timedelta(days=2)).date()
+        showtime = Showtime.objects.create(
+            movie=movie,
+            screen=screen,
+            show_date=future_date,
+            show_time=time(18, 0),
+            ticket_price=Decimal("100.00"),
+        )
+        url = reverse("book_seats", args=[showtime.pk])
+        barrier = threading.Barrier(2)
+        results = []
+
+        def attempt_booking(label, email):
+            client = Client()
+            try:
+                barrier.wait(timeout=10)
+                response = client.post(
+                    url,
+                    {
+                        "ticket_quantity": "1",
+                        "selected_seats": ["G01"],
+                        "customer_name": label,
+                        "customer_email": email,
+                    },
+                )
+                results.append(response.status_code)
+            finally:
+                connections.close_all()
+
+        t1 = threading.Thread(target=attempt_booking, args=("User One", "one@example.com"))
+        t2 = threading.Thread(target=attempt_booking, args=("User Two", "two@example.com"))
+        t1.start()
+        t2.start()
+        t1.join(timeout=20)
+        t2.join(timeout=20)
+
+        self.assertEqual(len(results), 2)
+        # Exactly one request succeeds (302 redirect to confirmation); the other
+        # is rejected cleanly (200 with conflict/busy message, never 500).
+        self.assertEqual(sorted(results), [200, 302])
+        self.assertEqual(SeatBooking.objects.filter(showtime=showtime).count(), 1)
+        self.assertEqual(
+            SeatReservation.objects.filter(showtime=showtime, seat_number="G01").count(),
+            1,
+        )
+
+
+class CrossSectionBookingAndThemeTests(TestCase):
+    def setUp(self):
+        from datetime import datetime
+        from .models import IST
+
+        self.now_ist = datetime(2026, 12, 19, 10, 0, tzinfo=IST)
+        self.theatre = Theatre.objects.create(
+            name="Cross Section Hall (DEMO)",
+            city="Hyderabad",
+            is_demo=True,
+        )
+        self.screen = Screen.objects.create(
+            theatre=self.theatre,
+            name="Screen 1",
+        )
+        self.salaar = Movie.objects.create(
+            title="Salaar: Part 1 – Ceasefire",
+            genre="Action / Thriller",
+            duration=175,
+            release_date=date(2023, 12, 22),
+            language="Telugu",
+            status=Movie.Status.NOW_SHOWING,
+            is_featured=True,
+            is_recommended=True,
+            ranking=1,
+            description="Hero spotlight theme test movie.",
+        )
+        self.showtime = Showtime.objects.create(
+            movie=self.salaar,
+            screen=self.screen,
+            show_date=date(2026, 12, 20),
+            show_time=time(18, 0),
+            ticket_price=Decimal("100.00"),
+            ground_ticket_price=Decimal("110.00"),
+            middle_ticket_price=Decimal("175.00"),
+            upper_ticket_price=Decimal("260.00"),
+        )
+
+    def test_mixed_section_booking_recalculates_server_prices_and_displays_breakdown(self):
+        with patch("django.utils.timezone.now", return_value=self.now_ist):
+            get_resp = self.client.get(reverse("book_seats", args=[self.showtime.pk]))
+            self.assertEqual(get_resp.status_code, 200)
+            self.assertContains(get_resp, "movies/js/booking.js?v=5")
+
+            # Book one seat from Ground, one from Middle, and two from Upper.
+            post_resp = self.client.post(
+                reverse("book_seats", args=[self.showtime.pk]),
+                {
+                    "ticket_quantity": "4",
+                    "selected_seats": ["G01", "M05", "U08", "U09"],
+                    "customer_name": "Mixed Viewer",
+                    "customer_email": "mixed@example.com",
+                    "total_paid": "1.00",
+                },
+            )
+            self.assertEqual(post_resp.status_code, 302)
+            booking = SeatBooking.objects.get(showtime=self.showtime)
+            self.assertEqual(booking.selected_seats, ["G01", "M05", "U08", "U09"])
+            # 110 + 175 + 260 + 260 = 805.00
+            self.assertEqual(booking.total_paid, Decimal("805.00"))
+            self.assertEqual(
+                set(
+                    SeatReservation.objects.filter(booking=booking).values_list(
+                        "seat_number", flat=True
+                    )
+                ),
+                {"G01", "M05", "U08", "U09"},
+            )
+
+            confirm_resp = self.client.get(
+                reverse("booking_success", args=[booking.confirmation_token])
+            )
+            self.assertEqual(confirm_resp.status_code, 200)
+            self.assertContains(confirm_resp, "G01")
+            self.assertContains(confirm_resp, "M05")
+            self.assertContains(confirm_resp, "U08")
+            self.assertContains(confirm_resp, "U09")
+            self.assertContains(confirm_resp, "805.00")
+
+    def test_mixed_section_booking_rejects_unavailable_and_duplicate_seats_atomically(self):
+        existing = SeatBooking.objects.create(
+            showtime=self.showtime,
+            customer_name="First Viewer",
+            customer_email="first@example.com",
+            selected_seats=["M05"],
+            total_paid=Decimal("175.00"),
+        )
+        SeatReservation.objects.create(
+            booking=existing,
+            showtime=self.showtime,
+            seat_number="M05",
+        )
+
+        with patch("django.utils.timezone.now", return_value=self.now_ist):
+            # Unavailable seat in the middle section blocks the whole mixed booking.
+            conflict_resp = self.client.post(
+                reverse("book_seats", args=[self.showtime.pk]),
+                {
+                    "ticket_quantity": "3",
+                    "selected_seats": ["G01", "M05", "U08"],
+                    "customer_name": "Second Viewer",
+                    "customer_email": "second@example.com",
+                },
+            )
+            self.assertEqual(conflict_resp.status_code, 200)
+            self.assertContains(conflict_resp, "M05")
+            self.assertEqual(SeatBooking.objects.count(), 1)
+            self.assertEqual(SeatReservation.objects.count(), 1)
+            self.assertFalse(
+                SeatReservation.objects.filter(
+                    showtime=self.showtime, seat_number__in=["G01", "U08"]
+                ).exists()
+            )
+
+            # Duplicate seat value across sections is rejected cleanly.
+            dup_resp = self.client.post(
+                reverse("book_seats", args=[self.showtime.pk]),
+                {
+                    "ticket_quantity": "2",
+                    "selected_seats": ["G01", "G01"],
+                    "customer_name": "Dup Viewer",
+                    "customer_email": "dup@example.com",
+                },
+            )
+            self.assertEqual(dup_resp.status_code, 200)
+            self.assertContains(dup_resp, "more than once")
+            self.assertEqual(SeatBooking.objects.count(), 1)
+
+    def test_booking_js_allows_free_cross_section_selection(self):
+        js_path = find("movies/js/booking.js")
+        self.assertIsNotNone(js_path)
+        with open(js_path, encoding="utf-8") as fh:
+            js = fh.read()
+        self.assertNotIn("autoSelectAdjacentSeats", js)
+        self.assertIn('addEventListener("change"', js)
+        self.assertIn("from any section", js)
+
+    def test_salaar_hero_supports_light_and_dark_themes(self):
+        with patch("django.utils.timezone.now", return_value=self.now_ist):
+            response = self.client.get(reverse("movie_list"))
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "cinema-hero-section")
+        self.assertContains(response, "Salaar: Part 1 – Ceasefire")
+        self.assertContains(response, "style.css?v=26")
+        self.assertContains(response, "data-theme-toggle")
+
+        css_path = find("movies/css/style.css")
+        self.assertIsNotNone(css_path)
+        with open(css_path, encoding="utf-8") as fh:
+            css = fh.read()
+
+        # Dark theme base styling remains intact.
+        self.assertIn("linear-gradient(180deg, #090d16 0%, #0d121c 100%)", css)
+        # Light theme overrides cover background, overlay, title, metadata,
+        # credits, synopsis, poster card, and secondary button.
+        for selector in (
+            'html[data-theme="light"] .cinema-hero-section {',
+            'html[data-theme="light"] .cinema-hero-section .hero-overlay {',
+            'html[data-theme="light"] .cinema-hero-section .hero-title {',
+            'html[data-theme="light"] .cinema-hero-section .meta-pill {',
+            'html[data-theme="light"] .cinema-hero-section .hero-credits-strip {',
+            'html[data-theme="light"] .cinema-hero-section .credit-name {',
+            'html[data-theme="light"] .cinema-hero-section .hero-synopsis {',
+            'html[data-theme="light"] .cinema-hero-section .hero-btn-details {',
+        ):
+            self.assertIn(selector, css)
+
+
+

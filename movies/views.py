@@ -9,7 +9,7 @@ from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import authenticate, get_user_model, login
 from django.contrib.auth.decorators import login_required
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, OperationalError, connection, transaction
 from django.db.models import (
     Avg,
     Case,
@@ -26,6 +26,7 @@ from django.shortcuts import render, get_object_or_404, redirect
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.http import url_has_allowed_host_and_scheme
+from django.views.decorators.cache import never_cache
 
 from .cities import SUPPORTED_CITIES, select_city
 from .forms import (
@@ -36,12 +37,14 @@ from .forms import (
     UserRegistrationForm,
 )
 from .models import (
+    IST,
     Movie,
     MovieReview,
     Showtime,
     SeatBooking,
     SeatReservation,
 )
+from .scheduling import ensure_rolling_schedule
 from .tickets import qr_data_uri, send_booking_confirmation
 
 
@@ -52,13 +55,16 @@ def get_seat_numbers(showtime):
     return showtime.screen.seat_numbers()
 
 
-def get_booked_seats(showtime):
+def get_booked_seats(showtime, valid_seats=None):
     reserved = set(
         SeatReservation.objects.filter(showtime=showtime).values_list(
             "seat_number",
             flat=True,
         )
     )
+
+    if valid_seats is None:
+        valid_seats = set(get_seat_numbers(showtime))
 
     # Include bookings created before individual seat reservations existed.
     for booking in SeatBooking.objects.filter(showtime=showtime).only(
@@ -68,15 +74,18 @@ def get_booked_seats(showtime):
             reserved.update(
                 seat
                 for seat in booking.selected_seats
-                if isinstance(seat, str)
-                and seat in get_seat_numbers(showtime)
+                if isinstance(seat, str) and seat in valid_seats
             )
 
     return reserved
 
 
 def movie_list(request):
-    select_city(request)
+    selected_city = select_city(request)
+    ensure_rolling_schedule(city=selected_city)
+    now_ist = timezone.now().astimezone(IST)
+    today_ist = now_ist.date()
+    current_time_ist = now_ist.time()
     movie_query = Movie.objects.annotate(
         average_rating=Avg("reviews__rating"),
         review_count=Count("reviews", distinct=True),
@@ -84,10 +93,17 @@ def movie_list(request):
         upcoming_showtime_count=Count(
             "showtimes",
             filter=Q(
-                showtimes__show_date__gte=timezone.localdate(),
                 showtimes__is_active=True,
+                showtimes__booking_open=True,
                 showtimes__screen__is_active=True,
                 showtimes__screen__theatre__is_active=True,
+            )
+            & (
+                Q(showtimes__show_date__gt=today_ist)
+                | Q(
+                    showtimes__show_date=today_ist,
+                    showtimes__show_time__gt=current_time_ist,
+                )
             ),
             distinct=True,
         ),
@@ -220,14 +236,11 @@ def movie_detail(request, movie_id):
     movie = get_object_or_404(Movie, id=movie_id)
 
     selected_city = select_city(request)
+    if movie.status == Movie.Status.NOW_SHOWING:
+        ensure_rolling_schedule(city=selected_city)
     reviews = movie.reviews.order_by("-created_at")
-    showtime_options = Showtime.objects.filter(
+    showtime_options = Showtime.objects.bookable().filter(
         movie=movie,
-        is_active=True,
-        booking_open=True,
-        show_date__gte=timezone.localdate(),
-        screen__is_active=True,
-        screen__theatre__is_active=True,
         screen__theatre__city=selected_city,
     ).annotate(
         lowest_ticket_price=Least(
@@ -241,7 +254,7 @@ def movie_detail(request, movie_id):
             "screen",
             "screen__theatre",
         )
-        .order_by("show_date", "show_time", "screen__theatre__name")[:6]
+        .order_by("show_date", "show_time", "screen__theatre__name", "screen__name", "pk")[:6]
     )
     for showtime in upcoming_showtimes:
         showtime.available_seat_count = (
@@ -295,14 +308,12 @@ def movie_detail(request, movie_id):
 def movie_showtimes(request, movie_id):
     movie = get_object_or_404(Movie, pk=movie_id)
     selected_city = select_city(request)
-    today = timezone.localdate()
-    showtime_choices = Showtime.objects.filter(
+    if movie.status == Movie.Status.NOW_SHOWING:
+        ensure_rolling_schedule(city=selected_city)
+    now_ist = timezone.now().astimezone(IST)
+    today = now_ist.date()
+    showtime_choices = Showtime.objects.bookable(now=now_ist).filter(
         movie=movie,
-        is_active=True,
-        booking_open=True,
-        show_date__gte=today,
-        screen__is_active=True,
-        screen__theatre__is_active=True,
         screen__theatre__city=selected_city,
     )
     base_queryset = showtime_choices.annotate(
@@ -360,13 +371,22 @@ def movie_showtimes(request, movie_id):
 
     sort = request.GET.get("sort", "time")
     if sort == "price":
-        showtimes = base_queryset.order_by("ticket_price", "show_date", "show_time")
+        showtimes = base_queryset.order_by(
+            "lowest_ticket_price",
+            "show_date",
+            "show_time",
+            "screen__theatre__name",
+            "screen__name",
+            "pk",
+        )
     else:
         sort = "time"
         showtimes = base_queryset.order_by(
             "show_date",
             "show_time",
             "screen__theatre__name",
+            "screen__name",
+            "pk",
         )
 
     grouped_showtimes = {}
@@ -414,17 +434,14 @@ def movie_showtimes(request, movie_id):
     )
 
 
+@never_cache
 def book_seats(request, showtime_id):
     showtime = get_object_or_404(
-        Showtime.objects.select_related(
+        Showtime.objects.bookable().select_related(
             "movie",
             "screen__theatre",
         ),
         id=showtime_id,
-        is_active=True,
-        booking_open=True,
-        screen__is_active=True,
-        screen__theatre__is_active=True,
     )
     select_city(request, showtime.city)
 
@@ -437,20 +454,17 @@ def book_seats(request, showtime_id):
     if ticket_quantity is not None and ticket_quantity not in range(1, 7):
         ticket_quantity = None
     other_showtimes = (
-        Showtime.objects.filter(
+        Showtime.objects.bookable()
+        .filter(
             movie=showtime.movie,
-            is_active=True,
-            booking_open=True,
-            show_date__gte=timezone.localdate(),
-            screen__is_active=True,
-            screen__theatre__is_active=True,
             screen__theatre__city=showtime.city,
         )
         .exclude(pk=showtime.pk)
         .select_related("screen__theatre")
-        .order_by("show_date", "show_time")
+        .order_by("show_date", "show_time", "screen__theatre__name", "screen__name", "pk")
     )
     all_seats = get_seat_numbers(showtime)
+    all_seats_set = set(all_seats)
     section_prices = {
         "G": showtime.ground_ticket_price or showtime.ticket_price,
         "M": showtime.middle_ticket_price or showtime.ticket_price,
@@ -477,7 +491,7 @@ def book_seats(request, showtime_id):
         )
 
     def render_booking(form):
-        booked_seats = get_booked_seats(showtime)
+        booked_seats = get_booked_seats(showtime, valid_seats=all_seats_set)
         for section in seat_sections:
             section["available_count"] = sum(
                 seat["number"] not in booked_seats
@@ -514,7 +528,11 @@ def book_seats(request, showtime_id):
         return render_booking(SeatBookingForm(initial=initial_data))
 
     form = SeatBookingForm(request.POST)
-    selected_seats = request.POST.getlist("selected_seats")
+    selected_seats = [
+        seat.strip()
+        for seat in request.POST.getlist("selected_seats")
+        if seat.strip()
+    ]
 
     if ticket_quantity is None:
         form.add_error(None, "Choose a ticket quantity from 1 to 6.")
@@ -533,22 +551,19 @@ def book_seats(request, showtime_id):
     if len(selected_seats) != len(set(selected_seats)):
         form.add_error(None, "The same seat cannot be selected more than once.")
         return render_booking(form)
-    if not set(selected_seats).issubset(all_seats):
+    if not set(selected_seats).issubset(all_seats_set):
         form.add_error(None, "One or more selected seats are invalid.")
         return render_booking(form)
 
     try:
         with transaction.atomic():
-            current_showtime = Showtime.objects.select_related(
+            showtime_qs = Showtime.objects.bookable().select_related(
                 "movie",
                 "screen__theatre",
-            ).get(
-                pk=showtime.pk,
-                is_active=True,
-                booking_open=True,
-                screen__is_active=True,
-                screen__theatre__is_active=True,
             )
+            if connection.features.has_select_for_update:
+                showtime_qs = showtime_qs.select_for_update()
+            current_showtime = showtime_qs.get(pk=showtime.pk)
             current_seats = set(get_seat_numbers(current_showtime))
             if not set(selected_seats).issubset(current_seats):
                 form.add_error(
@@ -557,7 +572,9 @@ def book_seats(request, showtime_id):
                     "choose seats again.",
                 )
                 return render_booking(form)
-            booked_seats = get_booked_seats(current_showtime)
+            booked_seats = get_booked_seats(
+                current_showtime, valid_seats=current_seats
+            )
             conflicts = set(selected_seats) & booked_seats
 
             if conflicts:
@@ -574,12 +591,13 @@ def book_seats(request, showtime_id):
                 booking.user = request.user
             booking.showtime = current_showtime
             booking.selected_seats = selected_seats
+            booking.status = SeatBooking.Status.CONFIRMED
             booking.total_paid = sum(
                 (
                     current_showtime.price_for_seat(seat)
                     for seat in selected_seats
                 ),
-                start=current_showtime.ticket_price * 0,
+                start=Decimal("0.00"),
             )
             booking.save()
             SeatReservation.objects.bulk_create(
@@ -596,8 +614,16 @@ def book_seats(request, showtime_id):
                 lambda: _send_booking_email(request, booking),
                 robust=True,
             )
+    except Showtime.DoesNotExist:
+        form.add_error(
+            None,
+            "This showtime is no longer open for booking. Please choose another show.",
+        )
+        return render_booking(form)
     except IntegrityError:
-        conflicts = set(selected_seats) & get_booked_seats(showtime)
+        conflicts = set(selected_seats) & get_booked_seats(
+            showtime, valid_seats=all_seats_set
+        )
         if not conflicts:
             raise
         form.add_error(
@@ -605,6 +631,18 @@ def book_seats(request, showtime_id):
             "These seats have just been booked: "
             + ", ".join(sorted(conflicts))
             + ". Please choose different seats.",
+        )
+        return render_booking(form)
+    except OperationalError:
+        logger.warning(
+            "Transient database lock while booking showtime %s",
+            showtime.pk,
+            exc_info=True,
+        )
+        form.add_error(
+            None,
+            "The booking system is briefly busy handling another reservation. "
+            "No seats were charged; please refresh availability and try again.",
         )
         return render_booking(form)
 
@@ -891,6 +929,8 @@ def admin_dashboard(request):
 
     user_search = request.GET.get("user_search", "").strip()
     booking_search = request.GET.get("booking_search", "").strip()
+    booking_status = request.GET.get("booking_status", "").strip()
+    booking_city = request.GET.get("booking_city", "").strip()
 
     users_qs = User.objects.order_by("-date_joined")
     if user_search:
@@ -906,17 +946,32 @@ def admin_dashboard(request):
         .select_related("showtime__movie", "showtime__screen__theatre", "user")
         .order_by("-booked_at")
     )
+    if booking_status in dict(SeatBooking.Status.choices):
+        bookings_qs = bookings_qs.filter(status=booking_status)
+    else:
+        booking_status = ""
+    if booking_city in SUPPORTED_CITIES:
+        bookings_qs = bookings_qs.filter(showtime__screen__theatre__city=booking_city)
+    else:
+        booking_city = ""
     if booking_search:
+        token_search = booking_search.upper().removeprefix("CB-").strip()
         bookings_qs = bookings_qs.filter(
             Q(customer_name__icontains=booking_search)
             | Q(customer_email__icontains=booking_search)
+            | Q(customer_phone__icontains=booking_search)
+            | Q(user__username__icontains=booking_search)
+            | Q(user__email__icontains=booking_search)
             | Q(showtime__movie__title__icontains=booking_search)
+            | Q(showtime__screen__theatre__name__icontains=booking_search)
+            | Q(showtime__screen__name__icontains=booking_search)
+            | (Q(confirmation_token__istartswith=token_search.lower()) if token_search else Q(pk__isnull=True))
         )
 
     reservations_qs = (
         SeatReservation.objects
         .select_related("showtime__movie", "showtime__screen__theatre", "booking")
-        .order_by("-pk")
+        .order_by("-booking__booked_at", "seat_number")
     )
 
     total_users = User.objects.count()
@@ -934,6 +989,9 @@ def admin_dashboard(request):
             "reservations": reservations_qs[:200],
             "user_search": user_search,
             "booking_search": booking_search,
+            "booking_status": booking_status,
+            "booking_city": booking_city,
+            "booking_statuses": SeatBooking.Status.choices,
             "total_users": total_users,
             "total_bookings": total_bookings,
             "total_reservations": total_reservations,
