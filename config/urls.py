@@ -18,7 +18,10 @@ Including another URLconf
 from django.contrib import admin
 from django.urls import path, include
 
+from movies import views as movie_views
+
 urlpatterns = [
+    path("healthz/", movie_views.health_check, name="health_check"),
     path("admin/", admin.site.urls),
     path("", include("movies.urls")),
 ]

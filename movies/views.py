@@ -9,7 +9,7 @@ from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth import authenticate, get_user_model, login
 from django.contrib.auth.decorators import login_required
-from django.db import IntegrityError, OperationalError, connection, transaction
+from django.db import DatabaseError, IntegrityError, OperationalError, connection, transaction
 from django.db.models import (
     Avg,
     Case,
@@ -562,7 +562,10 @@ def book_seats(request, showtime_id):
                 "screen__theatre",
             )
             if connection.features.has_select_for_update:
-                showtime_qs = showtime_qs.select_for_update()
+                if connection.features.has_select_for_update_of:
+                    showtime_qs = showtime_qs.select_for_update(of=("self",))
+                else:
+                    showtime_qs = showtime_qs.select_for_update()
             current_showtime = showtime_qs.get(pk=showtime.pk)
             current_seats = set(get_seat_numbers(current_showtime))
             if not set(selected_seats).issubset(current_seats):
@@ -835,6 +838,22 @@ def user_bookings(request):
     )
 
 
+@never_cache
+def health_check(request):
+    """Lightweight readiness probe for Render (does not mutate or seed data)."""
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT 1")
+            cursor.fetchone()
+    except DatabaseError:
+        logger.exception("Health check database probe failed")
+        return JsonResponse(
+            {"status": "error", "database": "unavailable"},
+            status=503,
+        )
+    return JsonResponse({"status": "ok", "database": "ok"})
+
+
 def search_suggestions(request):
     q = request.GET.get("q", "").strip()
     if len(q) < 1:
@@ -847,16 +866,16 @@ def search_suggestions(request):
             | Q(language__icontains=q)
             | Q(cast_and_crew__name__icontains=q)
         )
-        .distinct()
-        .order_by(
-            Case(
+        .annotate(
+            match_rank=Case(
                 When(title__istartswith=q, then=Value(0)),
                 When(title__icontains=q, then=Value(1)),
                 default=Value(2),
                 output_field=IntegerField(),
-            ),
-            "title",
-        )[:6]
+            )
+        )
+        .distinct()
+        .order_by("match_rank", "title")[:6]
     )
     results = [
         {

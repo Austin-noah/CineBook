@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 
 import os
 from pathlib import Path
+import dj_database_url
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
 
@@ -31,14 +32,23 @@ if not SECRET_KEY:
         )
     SECRET_KEY = "django-insecure-local-development-key-only"
 
+RENDER_EXTERNAL_HOSTNAME = os.environ.get("RENDER_EXTERNAL_HOSTNAME", "").strip()
+_default_allowed_hosts = (
+    "localhost,127.0.0.1,testserver,.onrender.com"
+    if DEBUG
+    else ".onrender.com"
+)
 ALLOWED_HOSTS = [
     host.strip()
     for host in os.environ.get(
         "DJANGO_ALLOWED_HOSTS",
-        "localhost,127.0.0.1,testserver,.onrender.com",
+        _default_allowed_hosts,
     ).split(",")
     if host.strip()
 ]
+if RENDER_EXTERNAL_HOSTNAME and RENDER_EXTERNAL_HOSTNAME not in ALLOWED_HOSTS:
+    ALLOWED_HOSTS.append(RENDER_EXTERNAL_HOSTNAME)
+
 CSRF_TRUSTED_ORIGINS = [
     "https://*.onrender.com",
     *[
@@ -49,6 +59,10 @@ CSRF_TRUSTED_ORIGINS = [
         if origin.strip()
     ],
 ]
+if RENDER_EXTERNAL_HOSTNAME:
+    render_origin = f"https://{RENDER_EXTERNAL_HOSTNAME}"
+    if render_origin not in CSRF_TRUSTED_ORIGINS:
+        CSRF_TRUSTED_ORIGINS.append(render_origin)
 
 # Application definition
 
@@ -98,18 +112,42 @@ WSGI_APPLICATION = 'config.wsgi.application'
 
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
+# Uses PostgreSQL when DATABASE_URL is configured (e.g., Render Blueprint),
+# and falls back to local SQLite for development without DATABASE_URL.
 
-DATABASES = {
-    'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': Path(
-            os.environ.get("DJANGO_SQLITE_PATH", BASE_DIR / "db.sqlite3")
-        ),
-        'OPTIONS': {
-            'timeout': 20,
-        },
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+if DATABASE_URL:
+    _is_sqlite_url = DATABASE_URL.startswith("sqlite:")
+    _ssl_require_env = os.environ.get("DJANGO_DB_SSL_REQUIRE")
+    _ssl_require = (
+        False
+        if _is_sqlite_url
+        else (
+            _ssl_require_env.lower() in {"true", "1", "yes"}
+            if _ssl_require_env is not None
+            else not DEBUG
+        )
+    )
+    DATABASES = {
+        "default": dj_database_url.parse(
+            DATABASE_URL,
+            conn_max_age=600,
+            conn_health_checks=True,
+            ssl_require=_ssl_require,
+        )
     }
-}
+else:
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.sqlite3',
+            'NAME': Path(
+                os.environ.get("DJANGO_SQLITE_PATH", BASE_DIR / "db.sqlite3")
+            ),
+            'OPTIONS': {
+                'timeout': 20,
+            },
+        }
+    }
 
 
 # Password validation
@@ -135,8 +173,8 @@ AUTHENTICATION_BACKENDS = [
 ]
 LOGIN_URL = "login"
 LOGIN_REDIRECT_URL = "movie_list"
-ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "Harsha")
-ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "vamsi")
+ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "").strip()
+ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "")
 
 
 # Internationalization
@@ -172,8 +210,11 @@ STORAGES = {
 
 SECURE_PROXY_SSL_HEADER = ("HTTP_X_FORWARDED_PROTO", "https")
 SESSION_COOKIE_SECURE = not DEBUG
+SESSION_COOKIE_HTTPONLY = True
 CSRF_COOKIE_SECURE = not DEBUG
+SECURE_CONTENT_TYPE_NOSNIFF = True
 SECURE_SSL_REDIRECT = not DEBUG
+SECURE_REDIRECT_EXEMPT = [r"^healthz/$"]
 SECURE_HSTS_SECONDS = 31536000 if not DEBUG else 0
 SECURE_HSTS_INCLUDE_SUBDOMAINS = not DEBUG
 

@@ -1,3 +1,4 @@
+import os
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 
@@ -342,29 +343,56 @@ class Command(BaseCommand):
         "without changing existing movies, reviews or bookings."
     )
 
+    def add_arguments(self, parser):
+        parser.add_argument(
+            "--skip-removals",
+            action="store_true",
+            help=(
+                "Do not delete legacy titles in REMOVED_MOVIE_TITLES "
+                "(recommended for production deploys)."
+            ),
+        )
+
     def handle(self, *args, **options):
         created_count = 0
         existing_count = 0
 
-        # --- Seed admin user (Render deployment auto-setup) ------------------
-        admin_username = getattr(settings, "ADMIN_USERNAME", "Harsha")
-        admin_password = getattr(settings, "ADMIN_PASSWORD", "vamsi")
-        User = get_user_model()
-        admin_user, admin_created = User.objects.get_or_create(
-            username=admin_username,
-            defaults={"is_staff": True, "is_superuser": True},
-        )
-        admin_user.is_staff = True
-        admin_user.is_superuser = True
-        admin_user.set_password(admin_password)
-        admin_user.save(update_fields=["is_staff", "is_superuser", "password"])
-        action = "created" if admin_created else "updated"
-        self.stdout.write(self.style.SUCCESS(
-            f"Admin user '{admin_username}' {action} with staff/superuser privileges."
-        ))
+        # --- Optional admin bootstrap (env-only, never uses hardcoded secrets) ---
+        admin_username = (getattr(settings, "ADMIN_USERNAME", "") or "").strip()
+        admin_password = getattr(settings, "ADMIN_PASSWORD", "") or ""
+        reset_password = os.environ.get("ADMIN_RESET_PASSWORD", "").lower() in {
+            "true",
+            "1",
+            "yes",
+        }
+        if admin_username and admin_password:
+            User = get_user_model()
+            admin_user, admin_created = User.objects.get_or_create(
+                username=admin_username,
+                defaults={"is_staff": True, "is_superuser": True},
+            )
+            update_fields = []
+            if not admin_user.is_staff:
+                admin_user.is_staff = True
+                update_fields.append("is_staff")
+            if not admin_user.is_superuser:
+                admin_user.is_superuser = True
+                update_fields.append("is_superuser")
+            if admin_created or reset_password:
+                admin_user.set_password(admin_password)
+                update_fields.append("password")
+            if update_fields:
+                admin_user.save(update_fields=update_fields)
+            action = "created" if admin_created else ("updated" if update_fields else "retained")
+            self.stdout.write(
+                self.style.SUCCESS(
+                    f"Admin user '{admin_username}' {action} with staff/superuser privileges."
+                )
+            )
         # ---------------------------------------------------------------------
 
-        Movie.objects.filter(title__in=REMOVED_MOVIE_TITLES).delete()
+        if not options.get("skip_removals"):
+            Movie.objects.filter(title__in=REMOVED_MOVIE_TITLES).delete()
 
         for movie_data in SAMPLE_MOVIES:
             target_status = movie_data.get("status", Movie.Status.CATALOGUE)

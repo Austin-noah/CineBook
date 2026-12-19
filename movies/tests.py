@@ -2466,4 +2466,137 @@ class CrossSectionBookingAndThemeTests(TestCase):
             self.assertIn(selector, css)
 
 
+class ProductionDeploymentAuditTests(TestCase):
+    def test_health_check_returns_ok_without_ssl_redirect(self):
+        with override_settings(
+            DEBUG=False,
+            SECURE_SSL_REDIRECT=True,
+            SECURE_REDIRECT_EXEMPT=[r"^healthz/$"],
+        ):
+            response = self.client.get(reverse("health_check"), secure=False)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {"status": "ok", "database": "ok"},
+        )
+        self.assertIn("no-store", response.headers.get("Cache-Control", ""))
+
+    def test_health_check_returns_503_on_database_error(self):
+        from django.db import DatabaseError
+
+        with patch("movies.views.connection.cursor", side_effect=DatabaseError("db down")):
+            response = self.client.get(reverse("health_check"))
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(
+            response.json(),
+            {"status": "error", "database": "unavailable"},
+        )
+
+    def test_production_settings_parse_postgres_url_and_enforce_security(self):
+        import os
+        import subprocess
+        import sys
+
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("DJANGO_", "DATABASE_", "ADMIN_", "RENDER_"))
+        }
+
+        # Missing DJANGO_SECRET_KEY in production must fail closed.
+        missing_key = subprocess.run(
+            [sys.executable, "-c", "import importlib, config.settings"],
+            env={**base_env, "DJANGO_DEBUG": "False"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(missing_key.returncode, 0)
+        self.assertIn("ImproperlyConfigured", missing_key.stderr)
+
+        # DATABASE_URL parses to PostgreSQL with SSL, pooling, and health checks.
+        prod_env = {
+            **base_env,
+            "DJANGO_DEBUG": "False",
+            "DJANGO_SECRET_KEY": "test-only-production-secret-key-at-least-50-chars-123456",
+            "DATABASE_URL": "postgresql://cinebook:secret@dpg-example-a/cinebook",
+            "RENDER_EXTERNAL_HOSTNAME": "cinebook-abc.onrender.com",
+        }
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import json, config.settings as s; "
+                    "print(json.dumps({"
+                    "'engine': s.DATABASES['default']['ENGINE'], "
+                    "'sslmode': s.DATABASES['default'].get('OPTIONS', {}).get('sslmode'), "
+                    "'conn_max_age': s.DATABASES['default'].get('CONN_MAX_AGE'), "
+                    "'health_checks': s.DATABASES['default'].get('CONN_HEALTH_CHECKS'), "
+                    "'allowed_hosts': s.ALLOWED_HOSTS, "
+                    "'csrf': s.CSRF_TRUSTED_ORIGINS, "
+                    "'admin_pw': s.ADMIN_PASSWORD, "
+                    "'ssl_exempt': s.SECURE_REDIRECT_EXEMPT"
+                    "}))"
+                ),
+            ],
+            env=prod_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        cfg = json.loads(probe.stdout.strip())
+        self.assertEqual(cfg["engine"], "django.db.backends.postgresql")
+        self.assertEqual(cfg["sslmode"], "require")
+        self.assertEqual(cfg["conn_max_age"], 600)
+        self.assertTrue(cfg["health_checks"])
+        self.assertIn("cinebook-abc.onrender.com", cfg["allowed_hosts"])
+        self.assertNotIn("localhost", cfg["allowed_hosts"])
+        self.assertNotIn("testserver", cfg["allowed_hosts"])
+        self.assertIn("https://cinebook-abc.onrender.com", cfg["csrf"])
+        self.assertEqual(cfg["admin_pw"], "")
+        self.assertIn(r"^healthz/$", cfg["ssl_exempt"])
+
+    def test_seed_movies_skip_removals_and_no_default_admin_created(self):
+        legacy_movie = Movie.objects.create(
+            title="Jawan",
+            genre="Action",
+            duration=169,
+            release_date=date(2023, 9, 7),
+            description="Must be kept when --skip-removals is passed.",
+        )
+        User = get_user_model()
+        with override_settings(ADMIN_USERNAME="", ADMIN_PASSWORD=""):
+            call_command("seed_movies", "--skip-removals", stdout=StringIO())
+
+        self.assertTrue(Movie.objects.filter(pk=legacy_movie.pk).exists())
+        self.assertEqual(User.objects.count(), 0)
+
+    def test_500_template_renders_without_database_context(self):
+        from django.template.loader import render_to_string
+
+        rendered = render_to_string("500.html")
+        self.assertIn("SERVER ERROR", rendered)
+        self.assertIn("CineBook", rendered)
+
+    def test_search_suggestions_uses_annotated_rank_for_postgres_distinct(self):
+        movie = Movie.objects.create(
+            title="Postgres Distinct Film",
+            genre="Drama",
+            duration=120,
+            release_date=date(2026, 1, 1),
+            language="English",
+            description="Search ranking distinct compatibility check.",
+        )
+        MoviePerson.objects.create(
+            movie=movie,
+            name="Distinct Actor",
+            role=MoviePerson.Role.MAIN_CAST,
+        )
+        response = self.client.get(reverse("search_suggestions"), {"q": "Postgres"})
+        self.assertEqual(response.status_code, 200)
+        titles = [item["title"] for item in response.json()["results"]]
+        self.assertEqual(titles, ["Postgres Distinct Film"])
+
+
+
 

@@ -1,9 +1,11 @@
 asgiref==3.12.1
 colorama==0.4.6
+dj-database-url==3.2.0
 Django==6.1.2
 gunicorn==23.0.0
 packaging==26.3
 pillow==12.3.0
+psycopg[binary]==3.3.10
 python-dotenv==1.2.4
 qrcode==8.2
 sqlparse==0.6.0

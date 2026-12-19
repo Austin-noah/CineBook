@@ -1,4 +1,5 @@
 import os
+import sys
 import django
 
 os.environ.setdefault("DJANGO_SETTINGS_MODULE", "config.settings")
@@ -8,9 +9,17 @@ from django.conf import settings
 from django.contrib.auth import get_user_model
 
 User = get_user_model()
-username = getattr(settings, "ADMIN_USERNAME", "Harsha")
-password = getattr(settings, "ADMIN_PASSWORD", "vamsi")
-email = os.environ.get("ADMIN_EMAIL", "harsha@cinebook.local")
+username = (getattr(settings, "ADMIN_USERNAME", "") or "").strip()
+password = getattr(settings, "ADMIN_PASSWORD", "") or ""
+email = os.environ.get("ADMIN_EMAIL", "").strip()
+
+if not username or not password:
+    print(
+        "Error: Set ADMIN_USERNAME and ADMIN_PASSWORD environment variables "
+        "before running create_superuser.py.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
 
 user, created = User.objects.get_or_create(
     username=username,
@@ -23,6 +32,8 @@ user, created = User.objects.get_or_create(
 
 user.is_staff = True
 user.is_superuser = True
+if email:
+    user.email = email
 user.set_password(password)
 user.save()
 
