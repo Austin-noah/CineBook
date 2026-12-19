@@ -1,5 +1,7 @@
 # CineBook
 
+A Django-based movie booking platform with dynamic showtimes and interactive seat selection.
+
 CineBook is a Django movie catalogue, community review and seat-booking demo.
 Public movie, review and booking pages do not require a user account; Django
 Admin remains protected by its normal staff login. No online payment is
@@ -176,7 +178,8 @@ make external API calls during the test suite.
 
 The included `render.yaml` installs requirements, collects static assets,
 applies migrations, seeds demonstration movies, venues and showtimes via
-`seed_movies`, and starts `config.wsgi:application` with Gunicorn. Set
+`seed_movies`, maintains the rolling schedule via `maintain_schedule`, and
+starts `config.wsgi:application` with Gunicorn. Set
 `DJANGO_DEBUG=False`, `DJANGO_SECRET_KEY`, `DJANGO_ALLOWED_HOSTS`, and
 `DJANGO_CSRF_TRUSTED_ORIGINS` in the Render environment. The manifest creates a
 secret and supplies the expected CineBook hostname; update the hostname values
@@ -200,4 +203,3 @@ reviews, reservations, admin data) can be lost when the service is replaced or
 restarted. This deployment configuration is suitable for a demonstration,
 not durable production bookings. Do not accept real payments or rely on this
 SQLite instance for business-critical data.
-# movie-booking
