@@ -18,6 +18,6 @@ services:
       - key: DJANGO_SECRET_KEY
         generateValue: true
       - key: DJANGO_ALLOWED_HOSTS
-        value: cinebook.onrender.com
+        value: cinebook-6djh.onrender.com
       - key: DJANGO_CSRF_TRUSTED_ORIGINS
-        value: https://cinebook.onrender.com
+        value: https://cinebook-6djh.onrender.com

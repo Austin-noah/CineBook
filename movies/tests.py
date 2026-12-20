@@ -2669,7 +2669,66 @@ class ProductionDeploymentAuditTests(TestCase):
         self.assertEqual(Theatre.objects.count(), 0)
         self.assertEqual(Showtime.objects.count(), 0)
 
+    def test_seed_movies_preserve_existing_keeps_admin_edits(self):
+        movie = Movie.objects.create(
+            title="Interstellar",
+            genre="Custom Genre",
+            duration=169,
+            release_date=date(2014, 11, 7),
+            language="English",
+            poster_url="https://example.com/custom-poster.jpg",
+            status=Movie.Status.CATALOGUE,
+            is_featured=False,
+            is_recommended=False,
+            ranking=9,
+            description="Admin-edited description.",
+        )
+        call_command(
+            "seed_movies",
+            "--skip-removals",
+            "--preserve-existing",
+            stdout=StringIO(),
+        )
+        movie.refresh_from_db()
+        self.assertEqual(movie.poster_url, "https://example.com/custom-poster.jpg")
+        self.assertEqual(movie.status, Movie.Status.CATALOGUE)
+        self.assertEqual(movie.ranking, 9)
+        self.assertEqual(movie.description, "Admin-edited description.")
 
+    def test_search_suggestions_returns_year_and_main_js_escapes_dom(self):
+        Movie.objects.create(
+            title="Safe <script> Film",
+            genre="Drama",
+            duration=118,
+            release_date=date(2025, 6, 15),
+            language="English",
+            description="XSS check film.",
+        )
+        resp = self.client.get(reverse("search_suggestions"), {"q": "Safe"})
+        self.assertEqual(resp.status_code, 200)
+        item = resp.json()["results"][0]
+        self.assertEqual(item["year"], 2025)
+        self.assertEqual(item["duration"], 118)
 
+        js_path = find("movies/js/main.js")
+        self.assertIsNotNone(js_path)
+        with open(js_path, encoding="utf-8") as fh:
+            js = fh.read()
+        self.assertNotIn("innerHTML", js)
+        self.assertIn("textContent", js)
+        self.assertIn("safeUrl(", js)
+
+    def test_production_logging_and_render_hostname_are_configured(self):
+        from django.conf import settings as dj_settings
+
+        self.assertIn("console", dj_settings.LOGGING["handlers"])
+        self.assertIn("django.request", dj_settings.LOGGING["loggers"])
+        self.assertIn("movies", dj_settings.LOGGING["loggers"])
+
+        with open("render.yaml", encoding="utf-8") as fh:
+            render_yaml = fh.read()
+        self.assertIn("cinebook-6djh.onrender.com", render_yaml)
+        self.assertIn("https://cinebook-6djh.onrender.com", render_yaml)
+        self.assertNotIn("value: cinebook.onrender.com", render_yaml)
 
 

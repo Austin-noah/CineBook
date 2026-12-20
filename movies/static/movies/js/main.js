@@ -179,6 +179,20 @@ if (navSearchInput) {
         });
     }
 
+    function safeUrl(raw) {
+        if (!raw || typeof raw !== "string") return "";
+        const value = raw.trim();
+        if (value.startsWith("/") && !value.startsWith("//")) return value;
+        try {
+            const parsed = new URL(value, window.location.origin);
+            return parsed.protocol === "https:" || parsed.protocol === "http:"
+                ? parsed.href
+                : "";
+        } catch {
+            return "";
+        }
+    }
+
     let debounceTimer = null;
     navSearchInput.addEventListener("input", () => {
         clearTimeout(debounceTimer);
@@ -199,15 +213,45 @@ if (navSearchInput) {
                 }
 
                 if (suggestionsBox) {
-                    suggestionsBox.innerHTML = data.results.map((movie) => `
-                        <a href="${movie.detail_url}" class="suggestion-item">
-                            ${movie.poster_url ? `<img src="${movie.poster_url}" alt="" class="suggestion-thumb">` : `<div class="suggestion-thumb-placeholder">🎬</div>`}
-                            <div class="suggestion-text">
-                                <div class="suggestion-title">${movie.title}</div>
-                                <div class="suggestion-meta">${movie.genre} · ${movie.language} (${movie.year})</div>
-                            </div>
-                        </a>
-                    `).join("");
+                    suggestionsBox.replaceChildren();
+                    data.results.forEach((movie) => {
+                        const link = document.createElement("a");
+                        link.className = "suggestion-item";
+                        link.href = safeUrl(movie.detail_url) || "#";
+
+                        const posterUrl = safeUrl(movie.poster_url);
+                        if (posterUrl) {
+                            const img = document.createElement("img");
+                            img.src = posterUrl;
+                            img.alt = "";
+                            img.className = "suggestion-thumb";
+                            link.appendChild(img);
+                        } else {
+                            const placeholder = document.createElement("div");
+                            placeholder.className = "suggestion-thumb-placeholder";
+                            placeholder.textContent = "🎬";
+                            link.appendChild(placeholder);
+                        }
+
+                        const textWrap = document.createElement("div");
+                        textWrap.className = "suggestion-text";
+
+                        const titleEl = document.createElement("div");
+                        titleEl.className = "suggestion-title";
+                        titleEl.textContent = movie.title || "";
+                        textWrap.appendChild(titleEl);
+
+                        const metaEl = document.createElement("div");
+                        metaEl.className = "suggestion-meta";
+                        const baseMeta = [movie.genre, movie.language].filter(Boolean).join(" · ");
+                        metaEl.textContent = movie.year
+                            ? `${baseMeta} (${movie.year})`
+                            : (movie.duration ? `${baseMeta} · ${movie.duration} min` : baseMeta);
+                        textWrap.appendChild(metaEl);
+
+                        link.appendChild(textWrap);
+                        suggestionsBox.appendChild(link);
+                    });
                     suggestionsBox.hidden = false;
                 }
             } catch (err) {

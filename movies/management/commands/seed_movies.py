@@ -352,6 +352,14 @@ class Command(BaseCommand):
                 "(recommended for production deploys)."
             ),
         )
+        parser.add_argument(
+            "--preserve-existing",
+            action="store_true",
+            help=(
+                "Do not overwrite fields on existing movies matched by title; "
+                "only insert missing records."
+            ),
+        )
 
     def handle(self, *args, **options):
         created_count = 0
@@ -409,25 +417,26 @@ class Command(BaseCommand):
                     "catalogue_rating": None,
                 },
             )
-            update_fields = []
-            poster_url = clean_movie_data.get("poster_url", "")
-            if poster_url and movie.poster_url != poster_url:
-                movie.poster_url = poster_url
-                update_fields.append("poster_url")
-            if target_status and movie.status != target_status:
-                movie.status = target_status
-                update_fields.append("status")
-            if clean_movie_data.get("is_featured") and not movie.is_featured:
-                movie.is_featured = True
-                update_fields.append("is_featured")
-            if clean_movie_data.get("is_recommended") and not movie.is_recommended:
-                movie.is_recommended = True
-                update_fields.append("is_recommended")
-            if clean_movie_data.get("ranking") and movie.ranking != clean_movie_data["ranking"]:
-                movie.ranking = clean_movie_data["ranking"]
-                update_fields.append("ranking")
-            if update_fields:
-                movie.save(update_fields=update_fields)
+            if not options.get("preserve_existing"):
+                update_fields = []
+                poster_url = clean_movie_data.get("poster_url", "")
+                if poster_url and movie.poster_url != poster_url:
+                    movie.poster_url = poster_url
+                    update_fields.append("poster_url")
+                if target_status and movie.status != target_status:
+                    movie.status = target_status
+                    update_fields.append("status")
+                if clean_movie_data.get("is_featured") and not movie.is_featured:
+                    movie.is_featured = True
+                    update_fields.append("is_featured")
+                if clean_movie_data.get("is_recommended") and not movie.is_recommended:
+                    movie.is_recommended = True
+                    update_fields.append("is_recommended")
+                if clean_movie_data.get("ranking") and movie.ranking != clean_movie_data["ranking"]:
+                    movie.ranking = clean_movie_data["ranking"]
+                    update_fields.append("ranking")
+                if update_fields:
+                    movie.save(update_fields=update_fields)
 
             for person_name, person_role, char_name, order in cast_data:
                 MoviePerson.objects.get_or_create(

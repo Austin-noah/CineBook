@@ -884,6 +884,7 @@ def search_suggestions(request):
             "genre": m.genre,
             "language": m.language,
             "duration": m.duration,
+            "year": m.release_date.year if m.release_date else None,
             "poster_url": m.poster_url,
             "detail_url": reverse("movie_detail", args=[m.pk]),
             "book_url": reverse("movie_showtimes", args=[m.pk]),
