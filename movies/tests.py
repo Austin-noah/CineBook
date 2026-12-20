@@ -2597,6 +2597,79 @@ class ProductionDeploymentAuditTests(TestCase):
         titles = [item["title"] for item in response.json()["results"]]
         self.assertEqual(titles, ["Postgres Distinct Film"])
 
+    def test_neon_pooled_and_direct_database_url_settings(self):
+        import os
+        import subprocess
+        import sys
+
+        base_env = {
+            k: v
+            for k, v in os.environ.items()
+            if not k.startswith(("DJANGO_", "DATABASE_", "ADMIN_", "RENDER_"))
+        }
+        snippet = (
+            "import json, config.settings as s; "
+            "db = s.DATABASES['default']; "
+            "print(json.dumps({"
+            "'engine': db['ENGINE'], "
+            "'options': db.get('OPTIONS', {}), "
+            "'conn_max_age': db.get('CONN_MAX_AGE'), "
+            "'health_checks': db.get('CONN_HEALTH_CHECKS'), "
+            "'disable_cursors': db.get('DISABLE_SERVER_SIDE_CURSORS')"
+            "}))"
+        )
+
+        # Neon pooled endpoint (PgBouncer transaction pooling)
+        pooled_probe = subprocess.run(
+            [sys.executable, "-c", snippet],
+            env={
+                **base_env,
+                "DJANGO_DEBUG": "False",
+                "DJANGO_SECRET_KEY": "test-only-production-secret-key-at-least-50-chars-123456",
+                "DATABASE_URL": "postgresql://neondb_owner:pass@ep-demo-pooler.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require",
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        pooled_cfg = json.loads(pooled_probe.stdout.strip())
+        self.assertEqual(pooled_cfg["engine"], "django.db.backends.postgresql")
+        self.assertEqual(pooled_cfg["options"].get("sslmode"), "require")
+        self.assertEqual(pooled_cfg["options"].get("channel_binding"), "require")
+        self.assertEqual(pooled_cfg["options"].get("connect_timeout"), 10)
+        self.assertEqual(pooled_cfg["conn_max_age"], 0)
+        self.assertTrue(pooled_cfg["health_checks"])
+        self.assertTrue(pooled_cfg["disable_cursors"])
+
+        # Neon direct endpoint enforces SSL even when DJANGO_DEBUG=True
+        direct_probe = subprocess.run(
+            [sys.executable, "-c", snippet],
+            env={
+                **base_env,
+                "DJANGO_DEBUG": "True",
+                "DATABASE_URL": "postgresql://neondb_owner:pass@ep-demo.us-east-2.aws.neon.tech/neondb",
+            },
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        direct_cfg = json.loads(direct_probe.stdout.strip())
+        self.assertEqual(direct_cfg["engine"], "django.db.backends.postgresql")
+        self.assertEqual(direct_cfg["options"].get("sslmode"), "require")
+        self.assertEqual(direct_cfg["options"].get("connect_timeout"), 10)
+        self.assertEqual(direct_cfg["conn_max_age"], 600)
+        self.assertTrue(direct_cfg["health_checks"])
+        self.assertFalse(direct_cfg["disable_cursors"])
+
+    def test_maintain_schedule_is_safe_noop_on_empty_database(self):
+        out = StringIO()
+        call_command("maintain_schedule", stdout=out)
+        self.assertIn("0 showtimes added", out.getvalue())
+        self.assertEqual(Movie.objects.count(), 0)
+        self.assertEqual(Theatre.objects.count(), 0)
+        self.assertEqual(Showtime.objects.count(), 0)
+
+
 
 
 

@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/6.1/ref/settings/
 
 import os
 from pathlib import Path
+from urllib.parse import urlparse
 import dj_database_url
 from django.core.exceptions import ImproperlyConfigured
 from dotenv import load_dotenv
@@ -112,12 +113,22 @@ WSGI_APPLICATION = 'config.wsgi.application'
 
 # Database
 # https://docs.djangoproject.com/en/6.1/ref/settings/#databases
-# Uses PostgreSQL when DATABASE_URL is configured (e.g., Render Blueprint),
-# and falls back to local SQLite for development without DATABASE_URL.
+# Uses PostgreSQL (including Neon) when DATABASE_URL is configured, and falls
+# back to local SQLite for development when DATABASE_URL is not set.
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 if DATABASE_URL:
-    _is_sqlite_url = DATABASE_URL.startswith("sqlite:")
+    _parsed_db_url = urlparse(DATABASE_URL)
+    _db_scheme = _parsed_db_url.scheme.lower()
+    _db_host = (_parsed_db_url.hostname or "").lower()
+    _is_sqlite_url = _db_scheme.startswith("sqlite")
+    _is_neon_host = "neon.tech" in _db_host
+    _pooled_env = os.environ.get("DJANGO_DB_POOLED")
+    _is_pooled_url = (
+        _pooled_env.lower() in {"true", "1", "yes"}
+        if _pooled_env is not None
+        else "-pooler." in _db_host
+    )
     _ssl_require_env = os.environ.get("DJANGO_DB_SSL_REQUIRE")
     _ssl_require = (
         False
@@ -125,17 +136,26 @@ if DATABASE_URL:
         else (
             _ssl_require_env.lower() in {"true", "1", "yes"}
             if _ssl_require_env is not None
-            else not DEBUG
+            else (not DEBUG or _is_neon_host)
         )
     )
-    DATABASES = {
-        "default": dj_database_url.parse(
-            DATABASE_URL,
-            conn_max_age=600,
-            conn_health_checks=True,
-            ssl_require=_ssl_require,
-        )
-    }
+    _conn_max_age_env = os.environ.get("DJANGO_DB_CONN_MAX_AGE")
+    _conn_max_age = (
+        int(_conn_max_age_env)
+        if _conn_max_age_env is not None and _conn_max_age_env.strip() != ""
+        else (0 if _is_pooled_url else 600)
+    )
+    _db_config = dj_database_url.parse(
+        DATABASE_URL,
+        conn_max_age=_conn_max_age,
+        conn_health_checks=True,
+        disable_server_side_cursors=_is_pooled_url,
+        ssl_require=_ssl_require,
+    )
+    if _db_config.get("ENGINE") == "django.db.backends.postgresql":
+        _db_config.setdefault("OPTIONS", {})
+        _db_config["OPTIONS"].setdefault("connect_timeout", 10)
+    DATABASES = {"default": _db_config}
 else:
     DATABASES = {
         'default': {
